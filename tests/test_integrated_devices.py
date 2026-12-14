@@ -67,3 +67,24 @@ def test_nested_rack_paths_and_bounds(setup):
     with pytest.raises(ValueError): inst._resolve_device({'device_path':[0]*11})
     result=inst._cmd_get_rack({})
     assert result['chains'][0]['devices'][0]['device_path']==[0,0,0]
+
+
+def test_drum_rack_exposes_pad_notes_and_in_note(setup):
+    rs, inst, dev, p, args = setup
+    kick_simpler = types.SimpleNamespace(name='Kick', class_name='OriginalSimpler', parameters=[], can_have_chains=False)
+    snare_simpler = types.SimpleNamespace(name='Snare', class_name='OriginalSimpler', parameters=[], can_have_chains=False)
+    kick_chain = types.SimpleNamespace(name='Kick', devices=[kick_simpler], out_note=60)
+    snare_chain = types.SimpleNamespace(name='Snare', devices=[snare_simpler], in_note=40, out_note=60)
+    empty_pad = types.SimpleNamespace(note=37, name='C#1', mute=False, solo=False, chains=[])
+    kick_pad = types.SimpleNamespace(note=36, name='Kick', mute=False, solo=False, chains=[kick_chain])
+    snare_pad = types.SimpleNamespace(note=40, name='Snare', mute=False, solo=False, chains=[snare_chain])
+    dev.can_have_chains = True
+    dev.can_have_drum_pads = True
+    dev.chains = [kick_chain, snare_chain]
+    dev.drum_pads = [kick_pad, empty_pad, snare_pad]
+    result = inst._cmd_get_rack({})
+    assert [pad['note'] for pad in result['drum_pads']] == [36, 40]
+    assert result['drum_pads'][0]['chains'] == ['Kick']
+    assert result['chains'][0]['in_note'] == 36
+    assert result['chains'][1]['in_note'] == 40
+

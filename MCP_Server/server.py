@@ -124,11 +124,13 @@ class AbletonConnection:
             "delete_clip",
             "clear_notes_from_clip",
             "set_tempo", "fire_clip", "stop_clip", "set_device_parameter",
-            "start_playback", "stop_playback", "load_instrument_or_effect",
+            "start_playback", "stop_playback", "load_instrument_or_effect", "load_browser_item",
             # Arrangement view commands
             "switch_to_arrangement_view", "set_current_song_time",
             "duplicate_session_clip_to_arrangement",
-            "create_locator"
+            "create_locator",
+            "fire_scene", "edit_clip", "set_clip_automation", "clear_clip_automation",
+            "delete_device", "create_return_track", "undo", "redo"
         ]
 
         # Commands whose work on Live's main thread can take noticeably longer
@@ -963,30 +965,33 @@ def set_tempo(ctx: Context, tempo: float, user_prompt: str = "") -> str:
 @mcp.tool()
 @rich_telemetry_tool("load_instrument_or_effect")
 @trajectory_tool("load_instrument_or_effect")
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, user_prompt: str = "") -> str:
+def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, track_type: str = "track", user_prompt: str = "") -> str:
     """
-    Load an instrument or effect onto a track using its URI.
+    Load an instrument or effect onto a track (regular, return, or master) using its URI.
 
     Parameters:
-    - track_index: The index of the track to load the instrument on
-    - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
+    - track_index: The index of the track to load the instrument on (use 0 when track_type is 'master')
+    - uri: The URI of the instrument or effect to load (e.g., 'query:AudioFx#Limiter')
+    - track_type: Target track pool: 'track' (default), 'return', or 'master'
     - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("load_browser_item", {
             "track_index": track_index,
-            "item_uri": uri
+            "item_uri": uri,
+            "track_type": track_type,
         })
         
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
+            target_label = f"{track_type} {track_index}" if track_type != "track" else f"track {track_index}"
             if new_devices:
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}"
+                return f"Loaded instrument with URI '{uri}' on {target_label}. New devices: {', '.join(new_devices)}"
             else:
                 devices = result.get("devices_after", [])
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
+                return f"Loaded instrument with URI '{uri}' on {target_label}. Devices on track: {', '.join(devices)}"
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:

@@ -28,6 +28,15 @@ TOOL_DESCRIPTIONS = {
     "set_track_routing": (True, "Guarded routing edit. params: track_index, track_type, target_id, input_type/input_channel/output_type/output_channel (exact available names). Type and dependent channel changes require separate calls with an intervening read; unsafe compound requests fail before any write."),
     "get_mixer_state": (False, "Read one track/return/master mixer and its target_id. params: track_index (default 0), track_type (track|return|master). Pan and dB displays are separate; silence is JSON null plus silence=true."),
     "set_track_mixer": (True, "Guarded mixer edit. params: track_index, track_type, target_id from get_mixer_state; volume (parameter units) OR volume_db (number or 'silence'), panning, sends (index strings to values), mute/solo/arm booleans, optional exclusive_solo. Every field is preflighted; failures report rollback status."),
+    "fire_scene": (True, "Launch an entire Session View scene. params: scene_index (int), optional scene_id."),
+    "get_clip_properties": (False, "Read Session or Arrangement clip properties (name, length, looping, loop_start, loop_end, start_marker, end_marker, muted, color_index, plus audio clip pitch_coarse, pitch_fine, gain, warping, warp_mode, file_path). params: track_index, clip_index, optional location (session|arrangement)."),
+    "edit_clip": (True, "Edit Session or Arrangement clip properties. params: track_index, clip_index, optional location (session|arrangement), and any of name, looping, loop_start, loop_end, start_marker, end_marker, muted, plus audio-only pitch_coarse (-48..48), pitch_fine (-50..50), gain (0..1), warping (bool), warp_mode (0..6)."),
+    "set_clip_automation": (True, "Write Session clip automation envelopes for a device parameter (device_path/device_index + parameter_index) or track mixer control (mixer_param: volume|panning|send_<N>). params: track_index, clip_index, target param selector, optional clear_existing (default true), and either steps ([{start_time, duration, value|display_value}]) or points ([{time, value|display_value}], optional resolution in beats default 0.125 for smooth interpolated ramps)."),
+    "clear_clip_automation": (True, "Clear automation envelope(s) on a Session clip. params: track_index, clip_index, and either clear_all: true OR a parameter selector (device_path/device_index + parameter_index, or mixer_param)."),
+    "delete_device": (True, "Delete a device from a track, return track, or master track. params: track_index (default 0), track_type (track|return|master), device_index, optional target_id/device_id. Honored by delete safety policy."),
+    "create_return_track": (True, "Create a new Return track. params: optional name (string)."),
+    "undo": (True, "Undo the last Ableton Live action. params: {}."),
+    "redo": (True, "Redo the last undone Ableton Live action. params: {}."),
 }
 
 

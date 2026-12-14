@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0"
+SCRIPT_VERSION = "1.10.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -112,6 +112,15 @@ INTEGRATION_COMMANDS = {
     "set_track_routing": ("_cmd_set_track_routing", True),
     "get_mixer_state": ("_cmd_get_mixer_state", False),
     "set_track_mixer": ("_cmd_set_track_mixer", True),
+    "fire_scene": ("_cmd_fire_scene", True),
+    "get_clip_properties": ("_cmd_get_clip_properties", False),
+    "edit_clip": ("_cmd_edit_clip", True),
+    "set_clip_automation": ("_cmd_set_clip_automation", True),
+    "clear_clip_automation": ("_cmd_clear_clip_automation", True),
+    "delete_device": ("_cmd_delete_device", True),
+    "create_return_track": ("_cmd_create_return_track", True),
+    "undo": ("_cmd_undo", True),
+    "redo": ("_cmd_redo", True),
 }
 SCRIPT_CAPABILITIES += sorted(INTEGRATION_COMMANDS)
 
@@ -1000,11 +1009,13 @@ class AbletonMCP(ControlSurface):
             elif command_type == "load_instrument_or_effect":
                 track_index = params.get("track_index", 0)
                 uri = params.get("uri", "")
-                response["result"] = self._load_instrument_or_effect(track_index, uri)
+                track_type = params.get("track_type", "track")
+                response["result"] = self._load_instrument_or_effect(track_index, uri, track_type=track_type)
             elif command_type == "load_browser_item":
                 track_index = params.get("track_index", 0)
                 item_uri = params.get("item_uri", "")
-                response["result"] = self._load_browser_item(track_index, item_uri)
+                track_type = params.get("track_type", "track")
+                response["result"] = self._load_browser_item(track_index, item_uri, track_type=track_type)
             # ── Arrangement view commands ──────────────────────────────
             elif command_type == "switch_to_arrangement_view":
                 response["result"] = self._switch_to_arrangement_view()
@@ -1258,6 +1269,343 @@ class AbletonMCP(ControlSurface):
         cue = cues[index]
         self._check_identity(cue, params.get("cue_id"), True)
         return self._set_current_song_time(cue.time)
+
+    def _cmd_fire_scene(self, params):
+        if set(params) - {"scene_index", "scene_id"}:
+            raise ValueError("Unknown fire_scene field")
+        scenes = self._song.scenes
+        index = strict_index(params.get("scene_index", 0), "scene_index", len(scenes))
+        scene = scenes[index]
+        if "scene_id" in params:
+            self._check_identity(scene, params.get("scene_id"), True)
+        scene.fire()
+        return self._target_record(scene, fired=True, scene_index=index)
+
+    def _resolve_clip_for_edit(self, params):
+        location = params.get("location", "session")
+        if location not in ("session", "arrangement"):
+            raise ValueError("location must be session or arrangement")
+        track, _, track_index = self._resolve_track(
+            {"track_index": params.get("track_index", 0), "track_type": "track",
+             "target_id": params.get("target_id")},
+            require_identity=False,
+        )
+        if location == "session":
+            slots = getattr(track, "clip_slots", ())
+            clip_index = strict_index(params.get("clip_index", 0), "clip_index", len(slots))
+            slot = slots[clip_index]
+            if not getattr(slot, "has_clip", False):
+                raise ValueError("No clip in slot")
+            clip = slot.clip
+        else:
+            clips = list(getattr(track, "arrangement_clips", ()))
+            clip_index = strict_index(params.get("clip_index", 0), "clip_index", len(clips))
+            clip = clips[clip_index]
+        if "clip_id" in params:
+            self._check_identity(clip, params.get("clip_id"), True)
+        return track, track_index, clip, clip_index, location
+
+    def _clip_properties_dict(self, clip, track_index, clip_index, location):
+        is_audio = bool(self._safe_attr(clip, "is_audio_clip", bool, False))
+        is_midi = bool(self._safe_attr(clip, "is_midi_clip", bool, False))
+        out = self._target_record(
+            clip,
+            track_index=track_index,
+            clip_index=clip_index,
+            location=location,
+            length=self._safe_attr(clip, "length", float, None),
+            is_audio_clip=is_audio,
+            is_midi_clip=is_midi,
+            looping=self._safe_attr(clip, "looping", bool, None),
+            loop_start=self._safe_attr(clip, "loop_start", float, None),
+            loop_end=self._safe_attr(clip, "loop_end", float, None),
+            start_marker=self._safe_attr(clip, "start_marker", float, None),
+            end_marker=self._safe_attr(clip, "end_marker", float, None),
+            muted=self._safe_attr(clip, "muted", bool, None),
+            color_index=self._safe_attr(clip, "color_index", int, None),
+        )
+        if is_audio:
+            out.update({
+                "pitch_coarse": self._safe_attr(clip, "pitch_coarse", int, None),
+                "pitch_fine": self._safe_attr(clip, "pitch_fine", float, None),
+                "gain": self._safe_attr(clip, "gain", float, None),
+                "gain_display_string": self._safe_attr(clip, "gain_display_string", str, None),
+                "warping": self._safe_attr(clip, "warping", bool, None),
+                "warp_mode": self._safe_attr(clip, "warp_mode", int, None),
+                "file_path": self._safe_attr(clip, "file_path", str, None),
+            })
+        return out
+
+    def _cmd_get_clip_properties(self, params):
+        if set(params) - {"track_index", "clip_index", "location", "target_id", "clip_id"}:
+            raise ValueError("Unknown get_clip_properties field")
+        _, track_index, clip, clip_index, location = self._resolve_clip_for_edit(params)
+        return self._clip_properties_dict(clip, track_index, clip_index, location)
+
+    def _cmd_edit_clip(self, params):
+        allowed = {"track_index", "clip_index", "location", "target_id", "clip_id",
+                   "name", "looping", "loop_start", "loop_end", "start_marker", "end_marker",
+                   "muted", "pitch_coarse", "pitch_fine", "gain", "warping", "warp_mode"}
+        if set(params) - allowed:
+            raise ValueError("Unknown edit_clip field")
+        _, track_index, clip, clip_index, location = self._resolve_clip_for_edit(params)
+        audio_only = {"pitch_coarse", "pitch_fine", "gain", "warping", "warp_mode"}
+        if (set(params) & audio_only) and not bool(self._safe_attr(clip, "is_audio_clip", bool, False)):
+            raise ValueError("Audio clip properties require an audio clip")
+
+        changes = []
+        if "name" in params:
+            name = params["name"]
+            if not isinstance(name, str) or len(name) > 256:
+                raise ValueError("name must be a string of at most 256 characters")
+            changes.append((clip, "name", name))
+        for bkey in ("looping", "muted", "warping"):
+            if bkey in params:
+                if type(params[bkey]) is not bool:
+                    raise ValueError(bkey + " must be boolean")
+                changes.append((clip, bkey, params[bkey]))
+        if "pitch_coarse" in params:
+            pc = params["pitch_coarse"]
+            if type(pc) is not int or not (-48 <= pc <= 48):
+                raise ValueError("pitch_coarse must be an integer between -48 and 48")
+            changes.append((clip, "pitch_coarse", pc))
+        if "pitch_fine" in params:
+            changes.append((clip, "pitch_fine", finite_number(params["pitch_fine"], "pitch_fine", -50.0, 50.0)))
+        if "gain" in params:
+            changes.append((clip, "gain", finite_number(params["gain"], "gain", 0.0, 1.0)))
+        if "warp_mode" in params:
+            wm = params["warp_mode"]
+            if type(wm) is not int or not (0 <= wm <= 6):
+                raise ValueError("warp_mode must be an integer between 0 and 6")
+            changes.append((clip, "warp_mode", wm))
+
+        def append_pair(start_key, end_key):
+            has_s, has_e = start_key in params, end_key in params
+            if not has_s and not has_e:
+                return
+            sv = finite_number(params[start_key], start_key, -1e6, 1e6) if has_s else None
+            ev = finite_number(params[end_key], end_key, -1e6, 1e6) if has_e else None
+            if has_s and has_e:
+                if sv >= ev:
+                    raise ValueError(start_key + " must be less than " + end_key)
+                cur_end = self._safe_attr(clip, end_key, float, None)
+                if cur_end is not None and sv >= cur_end:
+                    changes.append((clip, end_key, ev))
+                    changes.append((clip, start_key, sv))
+                else:
+                    changes.append((clip, start_key, sv))
+                    changes.append((clip, end_key, ev))
+            elif has_s:
+                changes.append((clip, start_key, sv))
+            else:
+                changes.append((clip, end_key, ev))
+
+        append_pair("loop_start", "loop_end")
+        append_pair("start_marker", "end_marker")
+        if not changes:
+            raise ValueError("No clip property change requested")
+        apply_changes(changes)
+        return self._clip_properties_dict(clip, track_index, clip_index, location)
+
+    def _resolve_automation_parameter(self, track, track_index, params):
+        mixer_param = params.get("mixer_param")
+        if mixer_param is not None:
+            if not isinstance(mixer_param, str):
+                raise ValueError("mixer_param must be a string")
+            mixer = track.mixer_device
+            if mixer_param == "volume":
+                return mixer.volume
+            if mixer_param == "panning":
+                return mixer.panning
+            if mixer_param.startswith("send_"):
+                try:
+                    sidx = int(mixer_param[5:])
+                except ValueError:
+                    raise ValueError("mixer_param send must be send_<index>")
+                sends = list(getattr(mixer, "sends", ()))
+                return sends[strict_index(sidx, "send_index", len(sends))]
+            raise ValueError("mixer_param must be volume, panning, or send_<index>")
+        dev_params = {"track_index": track_index, "track_type": "track"}
+        if "device_path" in params:
+            dev_params["device_path"] = params["device_path"]
+        elif "device_index" in params:
+            dev_params["device_index"] = params["device_index"]
+        if "device_id" in params:
+            dev_params["device_id"] = params["device_id"]
+        _, device, _ = self._resolve_device(dev_params, writing=False)
+        pidx = strict_index(params.get("parameter_index"), "parameter_index", len(device.parameters))
+        param = device.parameters[pidx]
+        if "parameter_id" in params:
+            self._check_identity(param, params.get("parameter_id"), True)
+        return param
+
+    def _resolve_automation_value(self, param, entry):
+        if ("value" in entry) == ("display_value" in entry):
+            raise ValueError("Each automation step/point must give exactly one of value or display_value")
+        val = (finite_number(entry["value"], "value", param.min, param.max) if "value" in entry
+               else self._value_for_display(param, entry["display_value"]))
+        if getattr(param, "is_quantized", False):
+            val = float(int(round(val)))
+        return float(val)
+
+    def _cmd_set_clip_automation(self, params):
+        allowed = {"track_index", "clip_index", "target_id", "clip_id",
+                   "device_path", "device_index", "device_id", "parameter_index", "parameter_id",
+                   "mixer_param", "steps", "points", "resolution", "clear_existing"}
+        if set(params) - allowed:
+            raise ValueError("Unknown set_clip_automation field")
+        if ("steps" in params) == ("points" in params):
+            raise ValueError("Give exactly one of steps or points")
+        track, track_index, clip, clip_index, _ = self._resolve_clip_for_edit(dict(params, location="session"))
+        param = self._resolve_automation_parameter(track, track_index, params)
+        clear_existing = params.get("clear_existing", True)
+        if type(clear_existing) is not bool:
+            raise ValueError("clear_existing must be boolean")
+
+        resolved_steps = []
+        if "steps" in params:
+            raw_steps = params["steps"]
+            if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > 2048:
+                raise ValueError("steps must be a non-empty list of at most 2048 items")
+            for item in raw_steps:
+                if not isinstance(item, dict):
+                    raise ValueError("Each step must be an object")
+                st = finite_number(item.get("start_time"), "start_time", 0.0, 1e6)
+                dur = finite_number(item.get("duration"), "duration", 1e-4, 1e6)
+                val = self._resolve_automation_value(param, item)
+                resolved_steps.append((st, dur, val))
+        else:
+            raw_points = params["points"]
+            if not isinstance(raw_points, list) or len(raw_points) < 2 or len(raw_points) > 256:
+                raise ValueError("points must be a list of 2..256 {time, value} objects")
+            res = finite_number(params.get("resolution", 0.125), "resolution", 0.03125, 4.0)
+            pts = []
+            for item in raw_points:
+                if not isinstance(item, dict):
+                    raise ValueError("Each point must be an object")
+                t = finite_number(item.get("time"), "time", 0.0, 1e6)
+                v = self._resolve_automation_value(param, item)
+                pts.append((t, v))
+            pts.sort(key=lambda pair: pair[0])
+            for idx in range(len(pts) - 1):
+                t0, v0 = pts[idx]
+                t1, v1 = pts[idx + 1]
+                span = t1 - t0
+                if span <= 1e-6:
+                    continue
+                count = max(1, int(math.ceil(span / res)))
+                step_dur = span / float(count)
+                for k in range(count):
+                    frac = float(k) / float(count) if count > 1 else 0.0
+                    val = v0 + (v1 - v0) * frac
+                    if getattr(param, "is_quantized", False):
+                        val = float(int(round(val)))
+                    resolved_steps.append((t0 + k * step_dur, step_dur, float(val)))
+            if len(resolved_steps) > 2048:
+                raise ValueError("Interpolated points exceed 2048 steps; increase resolution")
+            if not resolved_steps:
+                raise ValueError("points must span a positive time range")
+
+        cleared = False
+        if clear_existing and hasattr(clip, "clear_envelope"):
+            try:
+                clip.clear_envelope(param)
+                cleared = True
+            except Exception:
+                cleared = False
+
+        env = clip.automation_envelope(param) if hasattr(clip, "automation_envelope") else None
+        if env is None and hasattr(clip, "create_automation_envelope"):
+            env = clip.create_automation_envelope(param)
+        if env is None:
+            raise RuntimeError("Live did not return an automation envelope for this parameter")
+        for st, dur, val in resolved_steps:
+            env.insert_step(st, dur, val)
+        return {
+            "track_index": track_index,
+            "clip_index": clip_index,
+            "parameter_name": str(getattr(param, "name", "")),
+            "steps_written": len(resolved_steps),
+            "cleared": cleared,
+            "min": float(param.min),
+            "max": float(param.max),
+        }
+
+    def _cmd_clear_clip_automation(self, params):
+        allowed = {"track_index", "clip_index", "target_id", "clip_id",
+                   "device_path", "device_index", "device_id", "parameter_index", "parameter_id",
+                   "mixer_param", "clear_all"}
+        if set(params) - allowed:
+            raise ValueError("Unknown clear_clip_automation field")
+        track, track_index, clip, clip_index, _ = self._resolve_clip_for_edit(dict(params, location="session"))
+        clear_all = params.get("clear_all", False)
+        if type(clear_all) is not bool:
+            raise ValueError("clear_all must be boolean")
+        if clear_all:
+            if not hasattr(clip, "clear_all_envelopes"):
+                raise RuntimeError("Host clip does not support clear_all_envelopes")
+            clip.clear_all_envelopes()
+            return {"track_index": track_index, "clip_index": clip_index, "cleared_all": True}
+        param = self._resolve_automation_parameter(track, track_index, params)
+        if not hasattr(clip, "clear_envelope"):
+            raise RuntimeError("Host clip does not support clear_envelope")
+        clip.clear_envelope(param)
+        return {
+            "track_index": track_index,
+            "clip_index": clip_index,
+            "parameter_name": str(getattr(param, "name", "")),
+            "cleared": True,
+        }
+
+    def _cmd_delete_device(self, params):
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "device_index", "device_id"}:
+            raise ValueError("Unknown delete_device field")
+        track, kind, index = self._resolve_track(params, require_identity=False)
+        devices = list(getattr(track, "devices", ()))
+        didx = strict_index(params.get("device_index"), "device_index", len(devices))
+        device = devices[didx]
+        if "device_id" in params:
+            self._check_identity(device, params.get("device_id"), True)
+        name = str(getattr(device, "name", ""))
+        track.delete_device(didx)
+        return {"deleted": True, "track_type": kind, "track_index": index, "device_index": didx, "device_name": name}
+
+    def _cmd_create_return_track(self, params):
+        if set(params) - {"name"}:
+            raise ValueError("Unknown create_return_track field")
+        name = params.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 256):
+            raise ValueError("name must be a string of at most 256 characters")
+        self._song.create_return_track()
+        idx = len(self._song.return_tracks) - 1
+        rt = self._song.return_tracks[idx]
+        if name:
+            rt.name = name
+        return self._target_record(rt, track_type="return", track_index=idx)
+
+    def _cmd_undo(self, params):
+        if params:
+            raise ValueError("undo takes no parameters")
+        if not bool(getattr(self._song, "can_undo", True)):
+            return {"undone": False, "can_undo": False, "can_redo": bool(getattr(self._song, "can_redo", False))}
+        self._song.undo()
+        return {
+            "undone": True,
+            "can_undo": bool(getattr(self._song, "can_undo", False)),
+            "can_redo": bool(getattr(self._song, "can_redo", False)),
+        }
+
+    def _cmd_redo(self, params):
+        if params:
+            raise ValueError("redo takes no parameters")
+        if not bool(getattr(self._song, "can_redo", True)):
+            return {"redone": False, "can_undo": bool(getattr(self._song, "can_undo", False)), "can_redo": False}
+        self._song.redo()
+        return {
+            "redone": True,
+            "can_undo": bool(getattr(self._song, "can_undo", False)),
+            "can_redo": bool(getattr(self._song, "can_redo", False)),
+        }
 
     def _cmd_stop_all_clips(self, params):
         self._song.stop_all_clips()
@@ -1517,6 +1865,50 @@ class AbletonMCP(ControlSurface):
             raise CommandFailure("stale_target", "Device class changed")
         return track, device, path
 
+    def _drum_pad_info(self, device):
+        """Return (populated_pads, chain_note_pairs) for a Drum Rack."""
+        pads_out = []
+        chain_pairs = []
+        if not getattr(device, "can_have_drum_pads", False):
+            return pads_out, chain_pairs
+        try:
+            for pad in getattr(device, "drum_pads", ()) or ():
+                pad_chains = list(getattr(pad, "chains", ()) or ())
+                if not pad_chains:
+                    continue
+                note = self._safe_attr(pad, "note", int, None)
+                if note is None:
+                    continue
+                pads_out.append({
+                    "note": note,
+                    "name": self._safe_attr(pad, "name", str, ""),
+                    "mute": bool(self._safe_attr(pad, "mute", bool, False)),
+                    "solo": bool(self._safe_attr(pad, "solo", bool, False)),
+                    "chains": [self._safe_attr(c, "name", str, "") for c in pad_chains],
+                })
+                for pc in pad_chains:
+                    chain_pairs.append((pc, note))
+        except Exception:
+            pass
+        return pads_out, chain_pairs
+
+    def _chain_in_note(self, chain, chain_pairs):
+        note = self._safe_attr(chain, "in_note", int, None)
+        if note is not None:
+            return note
+        c_ptr = getattr(chain, "_live_ptr", None)
+        for pc, pnote in chain_pairs:
+            if pc is chain:
+                return pnote
+            if c_ptr is not None and getattr(pc, "_live_ptr", None) == c_ptr:
+                return pnote
+            try:
+                if pc == chain:
+                    return pnote
+            except Exception:
+                pass
+        return None
+
     def _device_record(self, device, path, budget, depth=0):
         if budget[0] <= 0: return {"truncated": True}
         budget[0] -= 1
@@ -1527,6 +1919,9 @@ class AbletonMCP(ControlSurface):
         result["parameters_truncated"] = len(parameters) > 128
         result["can_have_chains"] = bool(getattr(device, "can_have_chains", False))
         if result["can_have_chains"]:
+            pads_out, chain_pairs = self._drum_pad_info(device)
+            if pads_out:
+                result["drum_pads"] = pads_out
             chains = device.chains
             result["chains"] = []
             if depth < 4:
@@ -1536,7 +1931,11 @@ class AbletonMCP(ControlSurface):
                     for di, child in enumerate(chain.devices[:128]):
                         if budget[0] <= 0: break
                         children.append(self._device_record(child, path + [ci, di], budget, depth + 1))
-                    result["chains"].append(self._target_record(chain, chain_index=ci, devices=children))
+                    chain_rec = self._target_record(chain, chain_index=ci, devices=children)
+                    in_note = self._chain_in_note(chain, chain_pairs)
+                    if in_note is not None:
+                        chain_rec["in_note"] = in_note
+                    result["chains"].append(chain_rec)
             result["chains_truncated"] = len(chains) > len(result["chains"]) or budget[0] <= 0
         return result
 
@@ -2716,21 +3115,12 @@ class AbletonMCP(ControlSurface):
     
     
     
-    def _load_instrument_or_effect(self, track_index, uri):
-        """Load an instrument or effect onto a track by its browser URI.
+    def _load_instrument_or_effect(self, track_index, uri, track_type="track"):
+        """Load an instrument or effect onto a track (regular, return, or master) by browser URI."""
+        return self._load_browser_item(track_index, uri, track_type=track_type)
 
-        The command dispatcher above calls this method, but it was never
-        defined — and "load_instrument_or_effect" was missing from the list of
-        main-thread commands as well, so the command fell through to the final
-        "Unknown command" branch. Loading a device is exactly what
-        _load_browser_item does, so delegate to it; the only difference is the
-        parameter name the MCP server uses ("uri" vs "item_uri").
-        """
-        return self._load_browser_item(track_index, uri)
-
-    def _load_browser_item(self, track_index, item_uri):
-        strict_index(track_index, "track_index", len(self._song.tracks))
-        track = self._song.tracks[track_index]
+    def _load_browser_item(self, track_index, item_uri, track_type="track"):
+        track, kind, index = self._resolve_track({"track_index": track_index, "track_type": track_type})
         app = self.application()
         item = self._find_browser_item_by_uri(app.browser, item_uri)
         if item is None or not getattr(item, "is_loadable", False):
@@ -2747,14 +3137,17 @@ class AbletonMCP(ControlSurface):
             if same_live_object(view.selected_track, track):
                 view.selected_track = selected
         def step():
-            if not any(same_live_object(track, current) for current in self._song.tracks):
+            pool = ((self._song.master_track,) if kind == "master" else
+                    self._song.return_tracks if kind == "return" else self._song.tracks)
+            if not any(same_live_object(track, current) for current in pool):
                 raise CommandFailure("stale_target", "Load target disappeared")
             after = list(track.devices)
             changed = len(after) != len(before) or any(not same_live_object(a, b) for a, b in zip(after, before))
             if not changed and fingerprint(after) == old_values:
                 return _WAIT_FOR_TICK
             return {"loaded": True, "settled": True, "item_name": item.name,
-                    "track_name": track.name, "uri": item_uri,
+                    "track_name": track.name, "track_type": kind, "track_index": index,
+                    "uri": item_uri,
                     "new_devices": [d.name for d in after if not any(same_live_object(d, old) for old in before)]}
         try:
             view.selected_track = track
@@ -3513,6 +3906,7 @@ class AbletonMCP(ControlSurface):
             if returns:
                 chain_lists.append(("return_chains", returns))
 
+            _, chain_pairs = self._drum_pad_info(rack)
             for kind, chain_list in chain_lists:
                 for chain_index, chain in enumerate(chain_list):
                     entry = {
@@ -3529,8 +3923,10 @@ class AbletonMCP(ControlSurface):
                     except Exception:
                         pass
 
-                    # Drum racks expose the pad's note, which is what ties a
-                    # nested device back to the kick/snare/hat it voices.
+                    # Drum racks expose the pad's trigger note (in_note) and output note (out_note).
+                    in_note = self._chain_in_note(chain, chain_pairs)
+                    if in_note is not None:
+                        entry["in_note"] = in_note
                     note = self._safe_attr(chain, "out_note", int, None)
                     if note is not None:
                         entry["out_note"] = note
